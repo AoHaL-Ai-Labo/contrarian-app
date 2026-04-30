@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0a0e0a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Contrarian" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <title>Contrarian — 買い場シグナル</title>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0;
+      background: #0a0e0a;
+      overscroll-behavior: none;
+      -webkit-font-smoothing: antialiased;
+    }
+    body {
+      font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    }
+    button { font-family: inherit; }
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      height: 4px;
+      background: #1f2933;
+      outline: none;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 18px; height: 18px;
+      background: #22d36b;
+      border-radius: 50%;
+      cursor: pointer;
+    }
+    input[type="range"]::-moz-range-thumb {
+      width: 18px; height: 18px;
+      background: #22d36b;
+      border-radius: 50%;
+      cursor: pointer;
+      border: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel" data-presets="react">
+    const { useState, useMemo } = React;
+
+    const C = {
+      bg: '#0a0e0a', bgPanel: '#10151a', bgPanelLight: '#161d24',
+      border: '#1f2933', borderBright: '#2d3a47',
+      text: '#d4dde6', textDim: '#7a8896', textBright: '#ffffff',
+      buy: '#22d36b', warn: '#f5a623', danger: '#ef4444',
+      accent: '#7dd3fc', purple: '#a78bfa',
+    };
+
+    function vixLevelScore(vix) {
+      if (vix <= 15) return 0;
+      if (vix >= 50) return 100;
+      const pts = [[15,0],[22,15],[28,35],[35,60],[42,85],[50,100]];
+      for (let i = 0; i < pts.length-1; i++) {
+        const [x1,y1] = pts[i], [x2,y2] = pts[i+1];
+        if (vix >= x1 && vix <= x2) return y1 + ((vix-x1)/(x2-x1))*(y2-y1);
+      }
+      return 50;
+    }
+    function vixSpikeScore(t, y) {
+      if (!y || y <= 0) return 0;
+      const pct = (t/y - 1)*100;
+      if (pct <= 0) return 0;
+      if (pct >= 30) return 100;
+      const pts = [[0,0],[5,15],[10,35],[15,55],[20,75],[25,90],[30,100]];
+      for (let i = 0; i < pts.length-1; i++) {
+        const [x1,y1] = pts[i], [x2,y2] = pts[i+1];
+        if (pct >= x1 && pct <= x2) return y1 + ((pct-x1)/(x2-x1))*(y2-y1);
+      }
+      return 0;
+    }
+    function vixMaDeviationScore(vix, ma) {
+      if (!ma || ma <= 0) return 0;
+      const dev = (vix/ma - 1)*100;
+      if (dev <= -10) return 0;
+      if (dev >= 50) return 100;
+      const pts = [[-10,0],[0,30],[10,50],[25,70],[40,90],[50,100]];
+      for (let i = 0; i < pts.length-1; i++) {
+        const [x1,y1] = pts[i], [x2,y2] = pts[i+1];
+        if (dev >= x1 && dev <= x2) return y1 + ((dev-x1)/(x2-x1))*(y2-y1);
+      }
+      return 50;
+    }
+    function fgScore(fg) {
+      if (fg <= 10) return 100;
+      if (fg >= 90) return 0;
+      const inv = 100 - fg;
+      const c = (inv-50)/50;
+      const e = Math.sign(c) * Math.pow(Math.abs(c), 0.75);
+      return 50 + e * 50;
+    }
+    function sma(arr, p) {
+      if (arr.length < p) return null;
+      const s = arr.slice(-p);
+      return s.reduce((a,b)=>a+b,0) / p;
+    }
+    function calcCompositeScore(history, fg, w) {
+      const t = history[history.length-1];
+      const y = history[history.length-2];
+      const ma20 = sma(history, 20);
+      const lvl = vixLevelScore(t);
+      const spk = vixSpikeScore(t, y);
+      const dev = vixMaDeviationScore(t, ma20);
+      const fgS = fgScore(fg);
+      const total = lvl*w.level + spk*w.spike + dev*w.deviation + fgS*w.fg;
+      return {
+        total: Math.round(total),
+        components: {
+          level: { score: Math.round(lvl), value: t, weight: w.level },
+          spike: { score: Math.round(spk), value: y ? ((t/y-1)*100) : 0, weight: w.spike },
+          deviation: { score: Math.round(dev), value: ma20 ? ((t/ma20-1)*100) : 0, ma20, weight: w.deviation },
+          fg: { score: Math.round(fgS), value: fg, weight: w.fg },
+        },
+      };
+    }
+    function classifySignal(score) {
+      if (score >= 80) return { label: 'STRONG BUY', sub: '恐怖の極み・絶好の買い場', color: C.buy };
+      if (score >= 60) return { label: 'BUY', sub: '買い検討ゾーン', color: C.buy };
+      if (score >= 40) return { label: 'NEUTRAL', sub: '中立・様子見', color: C.warn };
+      if (score >= 20) return { label: 'WAIT', sub: '過熱気味・新規買いは慎重に', color: C.warn };
+      return { label: 'CAUTION', sub: '極端な強欲・反落リスク', color: C.danger };
+    }
+
+    const SCENARIOS = {
+      current: {
+        name: '現在 (2026.04.30)',
+        desc: '米株ラリー継続、日経VIは平静',
+        history: [27,26.5,27.2,28,27.5,28.2,27.8,28.5,29,28.2,27.5,28,28.8,29.2,28.5,28,28.5,29,29.5,28.8,29,29.3,29,28.8,29.2,29.5,29,29.2,29.5,29.55],
+        fg: 70,
+      },
+      reiwaBlackMonday: {
+        name: '令和ブラックマンデー (2024.08.05)',
+        desc: '前日比+大幅・MAから大乖離・米FG暴落',
+        history: [17,17.5,18,18.2,17.8,18.5,19,18.8,19.5,20,19.5,20,20.5,21,20.8,22,23,24,25,27,28,29,30,32,35,40,47,55,65,85.0],
+        fg: 17,
+      },
+      tariffShock: {
+        name: '関税ショック (2025.04.07)',
+        desc: 'トランプ関税で世界株急落',
+        history: [22,21.5,22.2,22.8,22.5,23,22.8,23.5,24,23.2,22.8,23,23.5,24,24.5,25,26,28,30,32,33,34,35,38,40,42,45,48,52,56.8],
+        fg: 4,
+      },
+      iranWar: {
+        name: 'イラン戦争懸念 (2026.03)',
+        desc: '中東地政学リスク',
+        history: [22,22.5,23,23.5,24,24.2,25,25.5,26,26.5,27,27.5,28,28.5,29,30,31,32,33,34,35,35.5,36,36.5,37,37.5,37.8,38,38.2,38.0],
+        fg: 15,
+      },
+      bullMarket: {
+        name: '楽観相場 (典型例)',
+        desc: 'VIが歴史的低水準・FGはGreed',
+        history: [22,21.5,21,20.5,20,19.8,19.5,19,18.8,18.5,18.2,18,17.8,17.5,17.3,17,16.8,16.5,16.3,16,16.2,16,15.8,16,16.2,16,15.8,16,16.2,16.5],
+        fg: 82,
+      },
+    };
+
+    function Sparkline({ data, ma20, height = 60 }) {
+      if (!data || data.length < 2) return null;
+      const W = 280, H = height, pad = 4;
+      const min = Math.min(...data, ma20 ? ma20-2 : data[0]);
+      const max = Math.max(...data, ma20 ? ma20+2 : data[0]);
+      const range = max - min || 1;
+      const x = i => pad + (i/(data.length-1))*(W-pad*2);
+      const y = v => H - pad - ((v-min)/range)*(H-pad*2);
+      const path = data.map((v,i)=>`${i===0?'M':'L'} ${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join(' ');
+      const fill = `${path} L ${x(data.length-1).toFixed(1)} ${H} L ${x(0).toFixed(1)} ${H} Z`;
+      const maY = ma20 ? y(ma20) : null;
+      const last = data[data.length-1], prev = data[data.length-2];
+      const isUp = last > prev;
+      const lineColor = isUp ? C.warn : C.accent;
+
+      return (
+        <svg viewBox={`0 0 ${W} ${H}`} style={{ width:'100%', height }}>
+          <defs>
+            <linearGradient id="sf" x1="0" x2="0" y1="0" y2="1">
+              <stop offset="0%" stopColor={lineColor} stopOpacity="0.3" />
+              <stop offset="100%" stopColor={lineColor} stopOpacity="0" />
+            </linearGradient>
+          </defs>
+          <path d={fill} fill="url(#sf)" />
+          <path d={path} fill="none" stroke={lineColor} strokeWidth="1.5" />
+          {maY !== null && (
+            <line x1={pad} y1={maY} x2={W-pad} y2={maY}
+              stroke={C.purple} strokeWidth="1" strokeDasharray="3 3" opacity="0.7" />
+          )}
+          <circle cx={x(data.length-1)} cy={y(last)} r="3" fill={lineColor} />
+          <circle cx={x(data.length-1)} cy={y(last)} r="6" fill={lineColor} opacity="0.3" />
+        </svg>
+      );
+    }
+
+    function Gauge({ value, color }) {
+      const pct = Math.min(100, Math.max(0, value));
+      const angle = (pct/100)*180 - 90;
+      return (
+        <svg viewBox="0 0 200 120" style={{ width:'100%', maxWidth: 240 }}>
+          <defs>
+            <linearGradient id="gg" x1="0%" x2="100%">
+              <stop offset="0%" stopColor={C.danger} />
+              <stop offset="50%" stopColor={C.warn} />
+              <stop offset="100%" stopColor={C.buy} />
+            </linearGradient>
+          </defs>
+          <path d="M 20 100 A 80 80 0 0 1 180 100" fill="none" stroke={C.border} strokeWidth="14" />
+          <path d="M 20 100 A 80 80 0 0 1 180 100" fill="none"
+            stroke="url(#gg)" strokeWidth="14"
+            strokeDasharray={`${(pct/100)*251} 251`} opacity={0.85} />
+          {[0,25,50,75,100].map(t=>{
+            const a = (t/100)*Math.PI - Math.PI;
+            return <line key={t}
+              x1={100+Math.cos(a)*70} y1={100+Math.sin(a)*70}
+              x2={100+Math.cos(a)*88} y2={100+Math.sin(a)*88}
+              stroke={C.borderBright} strokeWidth="1" />;
+          })}
+          <g transform={`translate(100, 100) rotate(${angle})`}>
+            <line x1="0" y1="0" x2="0" y2="-72"
+              stroke={color} strokeWidth="2.5" strokeLinecap="round" />
+            <circle cx="0" cy="0" r="6" fill={color} />
+            <circle cx="0" cy="0" r="3" fill={C.bg} />
+          </g>
+        </svg>
+      );
+    }
+
+    function ComponentBar({ label, score, weight, displayValue, hint, accentColor }) {
+      const contribution = score * weight;
+      return (
+        <div style={{ padding:'14px 16px', background:C.bgPanelLight, border:`1px solid ${C.border}`, marginBottom:8 }}>
+          <div style={{ display:'flex', justifyContent:'space-between', alignItems:'baseline', marginBottom:8 }}>
+            <div>
+              <div style={{ fontFamily:'JetBrains Mono, monospace', fontSize:10, color:C.textDim,
+                letterSpacing:'0.15em', textTransform:'uppercase' }}>
+                {label} <span style={{ color:accentColor }}>×{(weight*100).toFixed(0)}%</span>
+              </div>
+              <div style={{ fontFamily:'JetBrains Mono, monospace', fontSize:18, fontWeight:700,
+                color:C.textBright, marginTop:2 }}>
+                {displayValue}
+              </div>
+            </div>
+            <div style={{ textAlign:'right' }}>
+              <div style={{ fontFamily:'JetBrains Mono, monospace', fontSize:22, fontWeight:700, color:accentColor }}>
+                {score}
+              </div>
+              <div style={{ fontFamily:'JetBrains Mono, monospace', fontSize:9, color:C.textDim, letterSpacing:'0.1em' }}>
+                +{contribution.toFixed(1)}pt
+              </div>
+            </div>
+          </div>
+          <div style={{ height:4, background:C.border, position:'relative', overflow:'hidden' }}>
+            <div style={{ position:'absolute', top:0, left:0, height:'100%',
+              width:`${score}%`, background:accentColor, transition:'width 0.4s ease' }} />
+          </div>
+          {hint && <div style={{ fontSize:10, color:C.textDim, marginTop:8, lineHeight:1.5 }}>{hint}</div>}
+        </div>
+      );
+    }
+
+    function App() {
+      const [scenarioKey, setScenarioKey] = useState('current');
+      const [showAdvanced, setShowAdvanced] = useState(false);
+      const [weights, setWeights] = useState({ level:0.35, spike:0.25, deviation:0.20, fg:0.20 });
+
+      const scenario = SCENARIOS[scenarioKey];
+      const result = useMemo(() => calcCompositeScore(scenario.history, scenario.fg, weights), [scenario, weights]);
+      const signal = classifySignal(result.total);
+      const { components } = result;
+
+      return (
+        <div style={{
+          minHeight:'100vh', background:C.bg, color:C.text,
+          padding:'24px 18px 40px', maxWidth:480, margin:'0 auto',
+          backgroundImage:`radial-gradient(circle at 20% 0%, ${signal.color}08, transparent 60%)`,
+        }}>
+          <div style={{ display:'flex', justifyContent:'space-between', alignItems:'flex-end',
+            marginBottom:20, paddingBottom:14, borderBottom:`1px solid ${C.border}` }}>
+            <div>
+              <div style={{ fontFamily:'JetBrains Mono, monospace', fontSize:9, color:C.accent,
+                letterSpacing:'0.25em', textTransform:'uppercase' }}>
+                複合シグナル v2
+              </div>
+              <div style={{ fontFamily:'"IBM Plex Serif", Georgia, serif', fontSize:24, fontWeight:600,
+                color:C.textBright, marginTop:4, letterSpacing:'-0.01em' }}>
+                CONTRARIAN<span style={{ color:C.buy }}>.</span>
+              </div>
+            </div>
+            <div style={{ fontFamily:'JetBrains Mono, monospace', fontSize:9, color:C.textDim, textAlign:'right' }}>
+              <div>VIX×SPIKE×MA×F&G</div>
+              <div style={{ color:signal.color, marginTop:2 }}>● LIVE</div>
+            </div>
+          </div>
+
+          <div style={{ marginBottom:18 }}>
+            <div style={{ fontFamily:'JetBrains Mono, monospace', fontSize:9, color:C.textDim,
+              letterSpacing:'0.18em', textTransform:'uppercase', marginBottom:8 }}>
+              シナリオ選択
+            </div>
+            <div style={{ display:'grid', gap:6 }}>
+              {Object.entries(SCENARIOS).map(([key, s]) => (
+                <button key={key} onClick={() => setScenarioKey(key)}
+                  style={{
+                    background: key === scenarioKey ? `${C.buy}15` : C.bgPanel,
+                    border: `1px solid ${key === scenarioKey ? C.buy : C.border}`,
+                    color: C.text, padding:'10px 14px', cursor:'pointer',
+                    textAlign:'left', display:'flex', justifyContent:'space-between', alignItems:'center',
+                  }}>
+                  <div>
+                    <div style={{ fontSize:12, fontWeight:600, color:C.textBright }}>{s.name}</div>
+                    <div style={{ fontSize:10, color:C.textDim, marginTop:2 }}>{s.desc}</div>
+                  </div>
+                  {key === scenarioKey && <div style={{ color:C.buy, fontSize:14 }}>●</div>}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div style={{
+            background:`linear-gradient(180deg, ${C.bgPanel} 0%, ${C.bgPanelLight} 100%)`,
+            border:`1px solid ${signal.color}`, padding:'24px 22px 22px',
+            marginBottom:16, boxShadow:`0 0 40px ${signal.color}15`,
+          }}>
+            <div style={{ fontFamily:'JetBrains Mono, monospace', fontSize:10, color:C.textDim,
+              letterSpacing:'0.2em', textTransform:'uppercase' }}>
+              COMPOSITE BUY SCORE
+            </div>
+            <div style={{ display:'flex', flexDirection:'column', alignItems:'center', marginTop:8 }}>
+              <Gauge value={result.total} color={signal.color} />
+              <div style={{ fontFamily:'JetBrains Mono, monospace', fontSize:56, fontWeight:700,
+                color:signal.color, marginTop:-16, letterSpacing:'-0.04em', lineHeight:1 }}>
+                {result.total}
+              </div>
+              <div style={{ fontFamily:'JetBrains Mono, monospace', fontSize:10, color:C.textDim,
+                textTransform:'uppercase', letterSpacing:'0.15em', marginTop:4 }}>
+                OUT OF 100
+              </div>
+            </div>
+            <div style={{ marginTop:16, padding:'12px 16px',
+              background:`${signal.color}10`, border:`1px solid ${signal.color}40`, textAlign:'center' }}>
+              <div style={{ fontFamily:'JetBrains Mono, monospace', fontSize:18, fontWeight:700,
+                color:signal.color, letterSpacing:'0.08em' }}>
+                {signal.label}
+              </div>
+              <div style={{ fontSize:12, color:C.text, marginTop:4 }}>{signal.sub}</div>
+            </div>
+          </div>
+
+          <div style={{ background:C.bgPanel, border:`1px solid ${C.border}`,
+            padding:'16px 18px', marginBottom:16 }}>
+            <div style={{ display:'flex', justifyContent:'space-between', alignItems:'baseline', marginBottom:10 }}>
+              <div style={{ fontFamily:'JetBrains Mono, monospace', fontSize:10, color:C.textDim,
+                letterSpacing:'0.18em', textTransform:'uppercase' }}>
+                日経VI 30日推移
+              </div>
+              <div style={{ fontFamily:'JetBrains Mono, monospace', fontSize:9, color:C.purple }}>
+                ─ ─ MA20: {components.deviation.ma20?.toFixed(1) ?? '—'}
+              </div>
+            </div>
+            <Sparkline data={scenario.history} ma20={components.deviation.ma20} />
+          </div>
+
+          <div style={{ marginBottom:16 }}>
+            <div style={{ fontFamily:'JetBrains Mono, monospace', fontSize:10, color:C.textDim,
+              letterSpacing:'0.18em', textTransform:'uppercase', marginBottom:10 }}>
+              スコア内訳
+            </div>
+            <ComponentBar label="① VI水準" score={components.level.score} weight={components.level.weight}
+              displayValue={`${components.level.value.toFixed(2)}`}
+              hint="日経VIの絶対水準。30超で警戒、40超で恐怖。" accentColor={C.accent} />
+            <ComponentBar label="② VI急騰率（前日比）" score={components.spike.score} weight={components.spike.weight}
+              displayValue={`${components.spike.value >= 0 ? '+' : ''}${components.spike.value.toFixed(1)}%`}
+              hint="前日比+30%以上で底打ちサインの可能性大。パニック相場検知。" accentColor={C.warn} />
+            <ComponentBar label="③ MA20乖離率" score={components.deviation.score} weight={components.deviation.weight}
+              displayValue={`${components.deviation.value >= 0 ? '+' : ''}${components.deviation.value.toFixed(1)}%`}
+              hint="20日移動平均からの上方乖離。+25%超で異常状態。" accentColor={C.purple} />
+            <ComponentBar label="④ CNN F&G" score={components.fg.score} weight={components.fg.weight}
+              displayValue={`${components.fg.value}`}
+              hint="米国センチメント。25未満で買い場、75超で過熱。" accentColor={C.buy} />
+          </div>
+
+          <button onClick={() => setShowAdvanced(!showAdvanced)}
+            style={{ width:'100%', background:C.bgPanel, border:`1px solid ${C.border}`,
+              color:C.textDim, padding:'10px', cursor:'pointer',
+              fontFamily:'JetBrains Mono, monospace', fontSize:10,
+              letterSpacing:'0.15em', textTransform:'uppercase',
+              marginBottom: showAdvanced ? 8 : 16 }}>
+            {showAdvanced ? '▼ 重み調整を閉じる' : '▶ 重み調整を開く'}
+          </button>
+
+          {showAdvanced && (
+            <div style={{ background:C.bgPanel, border:`1px solid ${C.border}`,
+              padding:'16px 18px', marginBottom:16 }}>
+              {[
+                { key:'level', label:'VI水準', color:C.accent },
+                { key:'spike', label:'VI急騰率', color:C.warn },
+                { key:'deviation', label:'MA20乖離', color:C.purple },
+                { key:'fg', label:'F&G', color:C.buy },
+              ].map(({ key, label, color }) => (
+                <div key={key} style={{ marginBottom:12 }}>
+                  <div style={{ display:'flex', justifyContent:'space-between', fontSize:11, marginBottom:4 }}>
+                    <span style={{ color:C.textDim }}>{label}</span>
+                    <span style={{ fontFamily:'JetBrains Mono, monospace', color, fontWeight:700 }}>
+                      {(weights[key]*100).toFixed(0)}%
+                    </span>
+                  </div>
+                  <input type="range" min="0" max="100" step="5"
+                    value={weights[key]*100}
+                    onChange={e => {
+                      const v = Number(e.target.value)/100;
+                      setWeights(w => ({ ...w, [key]: v }));
+                    }}
+                    style={{ width:'100%' }} />
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div style={{ fontSize:10, color:C.textDim, lineHeight:1.6, padding:'14px 4px' }}>
+            ※ 本指標は投資助言ではありません。逆張り戦略には常にリスクが伴い、
+            恐怖の極みからさらに下落する可能性もあります（落ちるナイフ）。
+            投資判断はご自身の責任で。
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
